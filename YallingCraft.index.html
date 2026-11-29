@@ -1,1 +1,193 @@
+from pathlib import Path
+import json, zipfile, shutil, random
+
+root = Path("/mnt/data/blockworld-ultimate-500")
+if root.exists():
+    shutil.rmtree(root)
+(root / "src").mkdir(parents=True)
+
+# Core playable starter project, separated into small modules.
+core = {
+"index.html": """<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BLOCKWORLD ULTIMATE</title><link rel="stylesheet" href="./style.css"></head>
+<body><div id="game"></div><div id="hud"><div id="help">Commandes personnalisables au démarrage<br>Souris : regarder · clic gauche : miner · clic droit : poser</div><div id="crosshair">+</div><div id="hotbar"></div><div id="coords"></div></div>
+<div id="screen"><section class="panel"><h1>BLOCKWORLD ULTIMATE</h1><p>Configure tes touches puis explore ton monde.</p><div id="keys"></div><button id="start">JOUER</button><p class="small">Prototype 3D navigateur · connexion Internet requise pour charger Three.js.</p></section></div>
+<script type="module" src="./src/main.js"></script></body></html>""",
+"style.css": """*{box-sizing:border-box}html,body,#game{margin:0;width:100%;height:100%;overflow:hidden}body{font-family:Arial;background:#83c9ef}canvas{display:block}#hud{position:fixed;inset:0;color:white;text-shadow:1px 2px 2px #222;pointer-events:none}#help,#coords{position:absolute;background:#111b;padding:10px;border-radius:6px;top:12px;font-size:13px}#help{left:12px}#coords{right:12px}#crosshair{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);font-size:24px}#hotbar{position:absolute;bottom:18px;left:50%;transform:translateX(-50%);display:flex;gap:4px;padding:5px;background:#1119}.slot{width:44px;height:44px;border:2px solid #aaa;background:#5559;display:grid;place-items:center;font-size:23px}.active{border:3px solid white}#screen{position:fixed;inset:0;display:grid;place-items:center;background:#071725c9;color:white}.panel{width:min(540px,94vw);padding:25px;background:#1b2c3df5;border-radius:12px}h1{text-align:center}button{display:block;margin:15px auto;padding:12px 24px;border:0;border-radius:6px;background:#59a938;color:white;font-weight:bold;cursor:pointer}.small{text-align:center;font-size:11px}""",
+"README.md": """# BLOCKWORLD ULTIMATE — pack de 500 fichiers
+Prototype de jeu voxel pour navigateur avec modules de contenu séparés.
+## GitHub Pages
+Envoie tout le contenu de ce dossier à la racine de ton dépôt GitHub. Dans Settings → Pages, choisis Deploy from a branch, `main`, `/ (root)`.
+## Lancement local
+Utilise un serveur local (Live Server dans VS Code, par exemple). Les modules JavaScript ne fonctionnent pas toujours via `file://`.
+## Important
+Les 500 fichiers comprennent le noyau jouable et un grand catalogue de données (blocs, objets, recettes, créatures, biomes, structures et succès). Certains catalogues sont des bases de contenu à connecter aux systèmes de jeu au fur et à mesure; ils ne signifient pas que toutes ces fonctionnalités sont déjà implémentées.
+""",
+"src/main.js": """import { createEngine } from './systems/engine.js';
+import { createWorld } from './systems/world.js';
+import { createControls } from './systems/controls.js';
+import { createHUD } from './ui/hud.js';
+import { createSettings } from './ui/settings.js';
+const engine=createEngine(document.querySelector('#game'));
+const world=createWorld(engine.scene);
+const hud=createHUD();
+const settings=createSettings();
+settings.mount(document.querySelector('#keys'));
+document.querySelector('#start').addEventListener('click',()=>{
+ document.querySelector('#screen').style.display='none';
+ engine.renderer.domElement.requestPointerLock();
+});
+const controls=createControls(engine,world,settings.getBindings(),hud);
+document.addEventListener('pointerlockchange',()=>{
+ if(document.pointerLockElement!==engine.renderer.domElement) document.querySelector('#screen').style.display='grid';
+});
+engine.onFrame(dt=>{controls.update(dt);hud.update(engine.camera.position);});
+engine.start();
+""",
+"src/systems/engine.js": """import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
+export function createEngine(container){
+ const scene=new THREE.Scene();scene.background=new THREE.Color(0x86c9ef);scene.fog=new THREE.Fog(0x86c9ef,28,80);
+ const camera=new THREE.PerspectiveCamera(75,innerWidth/innerHeight,.1,180);
+ const renderer=new THREE.WebGLRenderer({antialias:false});renderer.setSize(innerWidth,innerHeight);renderer.setPixelRatio(Math.min(devicePixelRatio,1.5));renderer.shadowMap.enabled=true;container.appendChild(renderer.domElement);
+ scene.add(new THREE.HemisphereLight(0xffffff,0x64724c,1.5));
+ const sun=new THREE.DirectionalLight(0xffffff,1.8);sun.position.set(-18,32,20);sun.castShadow=true;sun.shadow.mapSize.set(1024,1024);scene.add(sun);
+ let callback=()=>{},last=performance.now();
+ function loop(now){requestAnimationFrame(loop);const dt=Math.min((now-last)/1000,.05);last=now;callback(dt);renderer.render(scene,camera);}
+ addEventListener('resize',()=>{camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix();renderer.setSize(innerWidth,innerHeight);});
+ return {scene,camera,renderer,onFrame(fn){callback=fn;},start(){requestAnimationFrame(loop);}};
+}
+""",
+"src/systems/world.js": """import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
+const colors={grass:0x5ca83c,dirt:0x80502e,stone:0x888888,wood:0x966033,leaves:0x287b35,sand:0xd8c27b};
+export function createWorld(scene){
+ const geo=new THREE.BoxGeometry(1,1,1),mats=Object.fromEntries(Object.entries(colors).map(([k,v])=>[k,new THREE.MeshLambertMaterial({color:v})]));
+ const blocks=new Map(),meshes=[],key=(x,y,z)=>`${x},${y},${z}`;
+ const heightAt=(x,z)=>Math.floor(1+Math.sin(x*.24)*.8+Math.cos(z*.21)*.7);
+ function add(x,y,z,type='grass'){x=Math.round(x);y=Math.round(y);z=Math.round(z);const id=key(x,y,z);if(blocks.has(id))return;const m=new THREE.Mesh(geo,mats[type]||mats.grass);m.position.set(x,y,z);m.castShadow=true;m.receiveShadow=true;m.userData={x,y,z,type};scene.add(m);blocks.set(id,m);meshes.push(m);}
+ function remove(m){const p=m.userData;blocks.delete(key(p.x,p.y,p.z));scene.remove(m);const i=meshes.indexOf(m);if(i>=0)meshes.splice(i,1);}
+ function tree(x,z){const y=heightAt(x,z)+1;for(let i=0;i<4;i++)add(x,y+i,z,'wood');for(let dx=-2;dx<=2;dx++)for(let dz=-2;dz<=2;dz++)for(let dy=2;dy<=4;dy++)if(Math.abs(dx)+Math.abs(dz)+(dy===4?1:0)<=4)add(x+dx,y+dy,z+dz,'leaves');}
+ for(let x=-20;x<=20;x++)for(let z=-20;z<=20;z++){const h=heightAt(x,z);for(let y=-2;y<=h;y++)add(x,y,z,y===h?'grass':y<-1?'stone':'dirt');}
+ [[-11,-8],[-7,10],[8,-11],[13,8],[1,14],[-14,3],[15,-4]].forEach(([x,z])=>tree(x,z));
+ return {add,remove,meshes,heightAt,blocks};
+}
+""",
+"src/systems/controls.js": """import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
+export function createControls(engine,world,bindings,hud){
+ const camera=engine.camera,keys={};let yaw=0,pitch=0,vy=0,grounded=false;const ray=new THREE.Raycaster();ray.far=6;
+ addEventListener('keydown',e=>{keys[e.code]=true;const n=Number(e.key);if(n>=1&&n<=5)hud.select(n-1);});
+ addEventListener('keyup',e=>keys[e.code]=false);
+ addEventListener('mousemove',e=>{if(document.pointerLockElement!==engine.renderer.domElement)return;yaw-=e.movementX*.0022;pitch=Math.max(-1.52,Math.min(1.52,pitch-e.movementY*.0022));camera.rotation.order='YXZ';camera.rotation.set(pitch,yaw,0);});
+ engine.renderer.domElement.addEventListener('click',()=>{if(document.pointerLockElement!==engine.renderer.domElement)engine.renderer.domElement.requestPointerLock();});
+ document.addEventListener('contextmenu',e=>e.preventDefault());
+ document.addEventListener('mousedown',e=>{if(document.pointerLockElement!==engine.renderer.domElement)return;ray.setFromCamera(new THREE.Vector2(0,0),camera);const h=ray.intersectObjects(world.meshes,false)[0];if(!h)return;if(e.button===0){if(h.object.userData.y>-2)world.remove(h.object);}else if(e.button===2){const n=h.face.normal,p=h.object.position;world.add(p.x+n.x,p.y+n.y,p.z+n.z,['grass','dirt','stone','wood','sand'][hud.selected()]);}});
+ const down=id=>keys[bindings[id]];
+ return {update(dt){if(document.pointerLockElement!==engine.renderer.domElement)return;const f=new THREE.Vector3(-Math.sin(yaw),0,-Math.cos(yaw)),r=new THREE.Vector3(Math.cos(yaw),0,-Math.sin(yaw)),v=new THREE.Vector3();if(down('forward'))v.add(f);if(down('back'))v.sub(f);if(down('right'))v.add(r);if(down('left'))v.sub(r);if(v.lengthSq())camera.position.add(v.normalize().multiplyScalar((down('run')?8:5)*dt));vy-=19*dt;camera.position.y+=vy*dt;const floor=world.heightAt(Math.round(camera.position.x),Math.round(camera.position.z))+1.62;if(camera.position.y<floor){camera.position.y=floor;vy=0;grounded=true;}else grounded=false;if(down('jump')&&grounded){vy=8;grounded=false;}}};
+}
+""",
+"src/ui/settings.js": """const defaults={forward:'KeyW',back:'KeyS',left:'KeyA',right:'KeyD',jump:'Space',run:'ShiftLeft'};
+const labels={forward:'Avancer',back:'Reculer',left:'Gauche',right:'Droite',jump:'Sauter',run:'Courir'};
+export function createSettings(){const bindings={...defaults};function mount(root){Object.entries(labels).forEach(([id,label])=>{const row=document.createElement('div');row.className='key-row';const name=document.createElement('span');name.textContent=label;const button=document.createElement('button');button.textContent=bindings[id].replace('Key','');button.onclick=()=>{button.textContent='Appuie…';const handler=e=>{e.preventDefault();bindings[id]=e.code;button.textContent=e.code.replace('Key','');removeEventListener('keydown',handler,true);};addEventListener('keydown',handler,true);};row.append(name,button);root.append(row);});}return {mount,getBindings:()=>({...bindings})};}
+""",
+"src/ui/hud.js": """export function createHUD(){const root=document.querySelector('#hotbar'),icons=['🟩','🟫','⬜','🪵','🟨'];let selected=0;function draw(){root.innerHTML='';icons.forEach((icon,i)=>{const d=document.createElement('div');d.className='slot'+(i===selected?' active':'');d.textContent=icon;root.append(d);});}draw();return {selected:()=>selected,select(i){selected=i;draw();},update(p){document.querySelector('#coords').textContent=`X ${Math.round(p.x)} Y ${Math.round(p.y)} Z ${Math.round(p.z)}`;}};}
+"""
+}
+for rel, content in core.items():
+    dest=root/rel; dest.parent.mkdir(parents=True,exist_ok=True); dest.write_text(content,encoding="utf-8")
+
+# Build 487 distinct data files, for exactly 500 files total including the 13 core files.
+def write_json(path, obj):
+    dest=root/path
+    dest.parent.mkdir(parents=True,exist_ok=True)
+    dest.write_text(json.dumps(obj,ensure_ascii=False,indent=2)+"\n",encoding="utf-8")
+
+materials = ["oak","birch","spruce","stone","granite","andesite","diorite","deepslate","sandstone","red_sandstone","moss","copper","iron","gold","diamond","obsidian","ice","clay","brick","crystal"]
+block_count=0
+for mat in materials:
+    for variant in ["block","slab","stairs","wall","pillar","polished","mossy","chiseled","cut","brick"]:
+        if block_count>=200: break
+        hardness= {"diamond":3.0,"obsidian":50.0,"wood":2.0,"ice":0.5,"sand":0.6}.get(mat,1.5)
+        write_json(f"src/content/blocks/{mat}_{variant}.json",{
+            "id":f"{mat}_{variant}","category":"block","material":mat,"variant":variant,
+            "hardness":hardness,"transparent":mat in ["ice","crystal"],
+            "tool":"pickaxe" if mat not in ["oak","birch","spruce"] else "axe",
+            "stack_limit":64,"description":f"{variant.replace('_',' ').title()} en {mat}"
+        })
+        block_count+=1
+    if block_count>=200: break
+
+item_names = [
+"wooden_pickaxe","stone_pickaxe","iron_pickaxe","gold_pickaxe","diamond_pickaxe","wooden_axe","stone_axe","iron_axe","diamond_axe",
+"wooden_shovel","stone_shovel","iron_shovel","diamond_shovel","wooden_sword","stone_sword","iron_sword","diamond_sword",
+"bow","crossbow","arrow","shield","fishing_rod","shears","flint_and_steel","bucket","water_bucket","lava_bucket",
+"apple","bread","carrot","potato","baked_potato","beetroot","melon_slice","pumpkin_pie","cookie","cooked_beef","raw_beef",
+"cooked_pork","raw_pork","cooked_chicken","raw_chicken","cooked_fish","raw_fish","golden_apple","honey_bottle",
+"leather","feather","string","bone","slimeball","ender_pearl","blaze_rod","gunpowder","coal","charcoal","iron_ingot",
+"gold_ingot","copper_ingot","diamond","emerald","lapis_lazuli","redstone_dust","quartz","amethyst_shard","stick","paper",
+"book","map","compass","clock","name_tag","saddle","lead","torch","lantern","campfire","crafting_table","furnace",
+"chest","door","trapdoor","ladder","rail","minecart","boat","bed","flower_pot","bucket_milk","experience_bottle",
+"firework_rocket","music_disc","recovery_compass","spyglass","brush","sniffer_egg","trident","elytra","totem_of_undying"
+]
+for i,name in enumerate(item_names[:100]):
+    write_json(f"src/content/items/{name}.json",{
+        "id":name,"category":"item","stack_limit":1 if any(x in name for x in ["sword","pickaxe","axe","shovel","bow","shield","trident","elytra"]) else 64,
+        "rarity":"rare" if any(x in name for x in ["diamond","totem","elytra","trident"]) else "common",
+        "description":name.replace("_"," ").capitalize(),
+        "usable":True
+    })
+
+recipe_outputs=["wooden_pickaxe","stone_pickaxe","iron_pickaxe","diamond_pickaxe","wooden_axe","stone_axe","iron_axe","diamond_axe","wooden_sword","stone_sword","iron_sword","diamond_sword","torch","chest","crafting_table","furnace","door","ladder","bread","cookie","paper","book","bow","arrow","shield","bucket","lantern","campfire","boat","rail","minecart","bed","compass","clock","map","fishing_rod","shears","flint_and_steel","golden_apple","pumpkin_pie","brick_block","glass","stone_bricks","mossy_bricks","anvil","hopper","dispenser","piston","observer","enchanting_table"]
+for i,out in enumerate(recipe_outputs):
+    write_json(f"src/content/recipes/recipe_{i+1:03}.json",{
+        "id":f"recipe_{i+1:03}","output":{"item":out,"count":1 if any(t in out for t in ["pickaxe","sword","axe","bow"]) else 4},
+        "station":"crafting_table","ingredients":[{"item":"oak_planks","count":3},{"item":"stick","count":2}],
+        "unlock":"discover_materials","shaped":True
+    })
+
+mob_names=["cow","sheep","pig","chicken","horse","donkey","mule","wolf","cat","rabbit","fox","bee","turtle","dolphin","cod","salmon","squid","glow_squid","goat","frog","camel","sniffer","bat","parrot","panda","polar_bear","llama","ocelot","mooshroom","iron_golem","snow_golem","villager","wandering_trader","zombie","skeleton","creeper","spider","cave_spider","enderman","witch","slime","magma_cube","blaze","ghast","drowned","husk","stray","phantom","warden","ender_dragon"]
+for name in mob_names:
+    hostile=name in ["zombie","skeleton","creeper","spider","cave_spider","enderman","witch","slime","magma_cube","blaze","ghast","drowned","husk","stray","phantom","warden","ender_dragon"]
+    write_json(f"src/content/mobs/{name}.json",{
+        "id":name,"category":"hostile" if hostile else "passive_or_neutral",
+        "health":200 if name=="ender_dragon" else 500 if name=="warden" else 20,
+        "movement_speed":0.23 if hostile else 0.18,"hostile":hostile,
+        "drops":[{"item":"rotten_flesh" if name=="zombie" else "string","chance":0.5}],
+        "spawn":{"dimension":"overworld","light":"dark" if hostile else "any"}
+    })
+
+biome_names=["plains","sunflower_plains","forest","flower_forest","birch_forest","old_growth_birch_forest","dark_forest","taiga","snowy_taiga","old_growth_pine_taiga","old_growth_spruce_taiga","savanna","savanna_plateau","windswept_hills","windswept_forest","windswept_gravelly_hills","jungle","sparse_jungle","bamboo_jungle","desert","swamp","mangrove_swamp","beach","snowy_beach","stony_shore","river","frozen_river","ocean","deep_ocean","cold_ocean","lukewarm_ocean","warm_ocean","frozen_ocean","mushroom_fields","dripstone_caves","lush_caves","deep_dark","meadow","grove","cherry_grove"]
+for name in biome_names:
+    cold=any(t in name for t in ["snow","frozen","grove","cold"])
+    wet=any(t in name for t in ["swamp","jungle","ocean","river"])
+    write_json(f"src/content/biomes/{name}.json",{
+        "id":name,"temperature":-0.5 if cold else 0.8,"humidity":0.85 if wet else 0.35,
+        "surface_block":"sand" if "desert" in name or "beach" in name else "snow" if cold else "grass",
+        "vegetation":"dense" if "forest" in name or "jungle" in name else "sparse",
+        "weather":["rain","clear"] if wet else ["clear","rain"] if not cold else ["snow","clear"]
+    })
+
+structure_names=["village_plains","village_desert","village_savanna","village_snowy","village_taiga","pillager_outpost","woodland_mansion","desert_temple","jungle_temple","igloo","shipwreck","ocean_ruin","ruined_portal","trail_ruins","ancient_city","stronghold","mineshaft","dungeon","trial_chambers","bastion_remnant","nether_fortress","end_city","witch_hut","buried_treasure","monument"]
+for name in structure_names:
+    write_json(f"src/content/structures/{name}.json",{
+        "id":name,"generation":"procedural_piece_set","min_distance":24,
+        "loot_table":name+"_loot","requires_surface":name not in ["ancient_city","mineshaft","stronghold"],
+        "description":name.replace("_"," ").title()
+    })
+
+achievement_names=["first_steps","wood_gatherer","stone_age","getting_an_upgrade","suit_up","hot_topic","isnt_it_iron_pick","diamonds","we_need_to_go_deeper","cover_me_with_diamonds","enchanter","zombie_doctor","eye_spy","the_end","free_the_end","adventuring_time","monster_hunter","sniper_duel","arbalistic","two_birds_one_arrow","bullseye","subspace_bubble"]
+for name in achievement_names:
+    write_json(f"src/content/achievements/{name}.json",{
+        "id":name,"title":name.replace("_"," ").title(),
+        "description":f"Débloquer le succès : {name.replace('_',' ')}",
+        "points":10 if name in ["first_steps","wood_gatherer"] else 30,
+        "secret":name in ["free_the_end","zombie_doctor"]
+    })
+
+all_files=[f for f in root.rglob("*") if f.is_file()]
+assert len(all_files)==500, len(all_files)
+zip_path=Path("/mnt/data/blockworld-ultimate-500-files.zip")
+with zipfile.ZipFile(zip_path,"w",zipfile.ZIP_DEFLATED) as z:
+    for f in all_files:
+        z.write(f,Path("blockworld-ultimate")/f.relative_to(root))
+print(f"Créé : {len(all_files)} fichiers exactement. ZIP : {zip_path.stat().st_size:,} octets.")
 
